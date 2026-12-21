@@ -1,0 +1,119 @@
+name: Publish live Journal Club PDF
+
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: journal-club-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.source.outputs.changed }}
+    steps:
+      - name: Fetch changed Overleaf source
+        id: source
+        env:
+          PROJECT_ID: ${{ secrets.OVERLEAF_PROJECT_ID }}
+          OVERLEAF_TOKEN: ${{ secrets.OVERLEAF_TOKEN }}
+        run: |
+          if [ -z "$PROJECT_ID" ] || [ -z "$OVERLEAF_TOKEN" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo 'Waiting for Overleaf credentials.'
+            exit 0
+          fi
+          umask 077
+          askpass="$RUNNER_TEMP/overleaf-askpass"
+          printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$OVERLEAF_TOKEN"' > "$askpass"
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          remote="https://git@git.overleaf.com/$PROJECT_ID"
+          revision=$(git ls-remote "$remote" HEAD | cut -f1)
+          published=$(curl -fsSL --max-time 20 "https://nilanjanphysics.github.io/journal-club-live-pdf/revision.txt?time=$(date +%s)" 2>/dev/null || true)
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] && [ -n "$revision" ] && [ "$revision" = "$published" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo 'No changes.'
+            exit 0
+          fi
+          git clone --quiet "$remote" source
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Install TeX Live
+        if: steps.source.outputs.changed == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends latexmk texlive-latex-extra texlive-fonts-recommended lmodern > /dev/null
+      - name: Compile PDF safely
+        if: steps.source.outputs.changed == 'true'
+        run: |
+          cd source
+          if ! latexmk -pdf -pdflatex='pdflatex -no-shell-escape %O %S' -interaction=nonstopmode -halt-on-error main.tex > "$RUNNER_TEMP/latex.log" 2>&1; then
+            echo 'LaTeX compilation failed. Check the document in Overleaf.'
+            exit 1
+          fi
+          cd ..
+          mkdir -p public
+          cp source/main.pdf public/document.pdf
+          git -C source rev-parse HEAD > public/revision.txt
+          cat > public/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Journal Club Schedule</title>
+            <style>
+              html,body{height:100%;margin:0;font:14px system-ui,sans-serif;background:#f8fafc;color:#1a365d}
+              body{display:flex;flex-direction:column}
+              header{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 16px;background:white;border-bottom:1px solid #e2e8f0}
+              a{color:#1155cc} iframe{border:0;flex:1;min-height:0;width:100%}
+            </style>
+          </head>
+          <body>
+            <header><span id="status">Journal Club schedule</span><a id="open" href="document.pdf" target="_blank" rel="noopener">Open PDF</a></header>
+            <iframe id="pdf" title="Journal Club schedule PDF" src="document.pdf"></iframe>
+            <script>
+              let revision = '';
+              async function refresh() {
+                try {
+                  const r = await fetch('revision.txt?time=' + Date.now(), {cache:'no-store'});
+                  if (!r.ok) return;
+                  const next = (await r.text()).trim();
+                  if (!next || next === revision) return;
+                  const url = 'document.pdf?v=' + encodeURIComponent(next);
+                  document.getElementById('pdf').src = url;
+                  document.getElementById('open').href = url;
+                  revision = next;
+                } catch (_) { /* Keep the last available PDF visible. */ }
+              }
+              refresh();
+              setInterval(refresh, 30000);
+            </script>
+          </body>
+          </html>
+          HTML
+      - name: Upload compiled publication
+        if: steps.source.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
